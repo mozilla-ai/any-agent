@@ -19,7 +19,7 @@ repos:
         exclude: \.ambr$
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: "v0.15.4"
+    rev: "v0.17.6"
     hooks:
       - id: ruff
         args:
@@ -41,13 +41,13 @@ repos:
         exclude: demo|scripts
 
   - repo: https://github.com/codespell-project/codespell
-    rev: "v2.4.1"
+    rev: "v2.4.3"
     hooks:
       - id: codespell
         exclude: CODE_OF_CONDUCT.md|tests/assets|package-lock\.json
 
   - repo: https://github.com/kynan/nbstripout
-    rev: 0.9.1
+    rev: 0.9.2
     hooks:
       - id: nbstripout
         language_version: python3.13
