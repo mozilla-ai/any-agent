@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING
+from typing import Any
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
@@ -13,11 +13,9 @@ from langchain_core.tools import tool
 from pydantic import BaseModel
 
 from any_agent import AgentConfig, AgentFramework, AnyAgent
-from any_agent.frameworks.langchain import ChatAnyLLM
+from any_agent.callbacks import Callback, Context
+from any_agent.frameworks.langchain import ChatAnyLLM, LangchainAgent
 from any_agent.vendor.langchain_any_llm import _convert_message_to_dict
-
-if TYPE_CHECKING:
-    from any_agent.frameworks.langchain import LangchainAgent
 
 
 def test_load_langchain_agent_default() -> None:
@@ -86,17 +84,49 @@ class SampleOutput(BaseModel):
     confidence: float
 
 
-def test_structured_output_without_tools() -> None:
-    """Test that structured output works correctly when no tools are present and tool-related params are not set."""
-    config = AgentConfig(model_id="openai:gpt-4o-mini", output_type=SampleOutput)
-    agent: LangchainAgent = AnyAgent.create(AgentFramework.LANGCHAIN, config)  # type: ignore[assignment]
+@pytest.mark.parametrize(
+    ("api_base", "api_key", "model_args"),
+    [
+        (None, None, {}),
+        ("https://proxy.example/v1", "test-key", {}),
+        (
+            "https://proxy.example/v1",
+            "test-key",
+            {
+                "model": "openai:other",
+                "api_base": "https://other.example/v1",
+                "api_key": "other-test-key",
+                "temperature": 0.2,
+                "frequency_penalty": 0.1,
+                "tools": [],
+                "tool_choice": "none",
+            },
+        ),
+    ],
+)
+def test_structured_output_without_tools(
+    api_base: str | None, api_key: str | None, model_args: dict[str, Any]
+) -> None:
+    """The structured follow-up uses the graph's model and route without its tools."""
+    callback_params: list[dict[str, Any]] = []
 
-    # Patch the agent's _agent to return a mock result for ainvoke
-    mock_agent = AsyncMock()
-    mock_agent.ainvoke.return_value = {
-        "messages": [AIMessage(content="Initial response")]
-    }
-    agent._agent = mock_agent
+    class CaptureFollowUp(Callback):
+        def before_llm_call(
+            self, context: Context, *args: Any, **kwargs: Any
+        ) -> Context:
+            if "response_format" in kwargs:
+                callback_params.append(kwargs)
+            return context
+
+    config = AgentConfig(
+        model_id="openai:gpt-4o-mini",
+        output_type=SampleOutput,
+        api_base=api_base,
+        api_key=api_key,
+        model_args=model_args,
+        callbacks=[CaptureFollowUp()],
+    )
+    agent: LangchainAgent = AnyAgent.create(AgentFramework.LANGCHAIN, config)  # type: ignore[assignment]
 
     def create_mock_response(content: str) -> ChatCompletion:
         return ChatCompletion(
@@ -114,20 +144,43 @@ def test_structured_output_without_tools() -> None:
         )
 
     with patch("any_agent.frameworks.langchain.acompletion") as mock_acompletion:
-        mock_acompletion.return_value = create_mock_response(
-            '{"answer": "Structured answer", "confidence": 0.95}'
-        )
+        mock_acompletion.side_effect = [
+            create_mock_response("Initial response"),
+            create_mock_response('{"answer": "Structured answer", "confidence": 0.95}'),
+        ]
         agent.run("Test question")
 
-        # Only expect that acompletion was called once for structured output
-        assert mock_acompletion.call_count == 1
-        call_args = mock_acompletion.call_args[1]
-        # Should not include any tool-related keys
+        first, follow_up = mock_acompletion.await_args_list
+        assert len(callback_params) == 1
+        assert "api_key" not in callback_params[0]
+        assert "api_base" not in callback_params[0]
+        call_args = follow_up.kwargs
+        for key in ("model", "api_base", "api_key", "temperature", "frequency_penalty"):
+            assert call_args.get(key) == first.kwargs.get(key)
+        assert call_args["messages"][-2]["content"] == "Initial response"
         assert "tools" not in call_args
         assert "tool_choice" not in call_args
-        # Should include response_format
-        assert "response_format" in call_args
         assert call_args["response_format"] == SampleOutput
+
+
+async def test_call_model_keeps_explicit_route_separate() -> None:
+    agent = LangchainAgent(
+        AgentConfig(model_id="openai:gpt-4o-mini", api_key="test-key")
+    )
+    with patch("any_agent.frameworks.langchain.acompletion") as complete:
+        complete.return_value = ChatCompletion(
+            id="test",
+            choices=[],
+            created=0,
+            model="gpt-4o-mini",
+            object="chat.completion",
+        )
+        await agent.call_model(api_base="https://other.example/v1", messages=[])
+
+    request = complete.await_args
+    assert request is not None
+    assert request.kwargs["api_base"] == "https://other.example/v1"
+    assert "api_key" not in request.kwargs
 
 
 def test_chat_anyllm_create_message_dicts() -> None:

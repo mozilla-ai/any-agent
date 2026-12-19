@@ -314,17 +314,13 @@ class LangchainAgent(AnyAgent):
                 "role": "user",
                 "content": f"Please conform your output to the following schema: {self.config.output_type.model_json_schema()}.",
             }
-            completion_params: dict[str, Any] = {}
-            if self.config.model_args:
-                # only include the temperature and frequency_penalty, not anything related to tools
-                completion_params["temperature"] = self.config.model_args.get(
-                    "temperature"
-                )
-                completion_params["frequency_penalty"] = self.config.model_args.get(
-                    "frequency_penalty"
-                )
-
-            completion_params["model"] = self.config.model_id
+            model_args = self.config.model_args or {}
+            completion_params: dict[str, Any] = {
+                key: model_args[key]
+                for key in ("temperature", "frequency_penalty")
+                if key in model_args
+            }
+            completion_params["model"] = model_args.get("model", self.config.model_id)
             previous_messages = [
                 _convert_message_to_dict(m) for m in result["messages"]
             ]
@@ -342,6 +338,12 @@ class LangchainAgent(AnyAgent):
         return str(result["messages"][-1].content)
 
     async def call_model(self, **kwargs: Any) -> ChatCompletion:
+        # Apply the graph's route here so before_llm_call callbacks never
+        # receive the configured credentials in the structured output request.
+        if "api_base" not in kwargs and "api_key" not in kwargs:
+            model_args = self.config.model_args or {}
+            kwargs["api_base"] = model_args.get("api_base", self.config.api_base)
+            kwargs["api_key"] = model_args.get("api_key", self.config.api_key)
         result = await acompletion(**kwargs)
         if not isinstance(result, ChatCompletion):
             error_message = f"Expected ChatCompletion, got {type(result)}"
