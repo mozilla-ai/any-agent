@@ -13,9 +13,10 @@ import glob
 import json
 import os
 import sys
+from typing import Any
 
 
-def parts_messages(raw):
+def parts_messages(raw: Any) -> list[dict[str, Any]] | None:
     """Turn a JSON message list into the parts format agentest reads."""
     try:
         msgs = json.loads(raw)
@@ -43,7 +44,7 @@ def parts_messages(raw):
     return out
 
 
-def value(v):
+def value(v: Any) -> dict[str, Any]:
     """Wrap a span attribute value in the OTLP JSON value shape."""
     if isinstance(v, bool):
         return {"boolValue": v}
@@ -52,7 +53,23 @@ def value(v):
     return {"stringValue": v if isinstance(v, str) else json.dumps(v)}
 
 
-def convert(src, dst):
+def span_status(raw: dict[str, Any]) -> dict[str, Any]:
+    """Map an OpenTelemetry SDK span status to OTLP JSON."""
+    codes = {"unset": 0, "ok": 1, "error": 2}
+    code = str(raw.get("status_code") or "unset").lower()
+    try:
+        mapped = codes[code]
+    except KeyError as exc:
+        message = f"unknown span status: {code}"
+        raise ValueError(message) from exc
+    status: dict[str, Any] = {"code": mapped}
+    description = raw.get("description")
+    if description:
+        status["message"] = str(description)
+    return status
+
+
+def convert(src: str, dst: str) -> None:
     """Convert one sample trace file to OTLP/JSON."""
     with open(src, encoding="utf-8") as fh:
         data = json.load(fh)
@@ -85,6 +102,9 @@ def convert(src, dst):
             "endTimeUnixNano": str(s.get("end_time")),
             "attributes": [{"key": k, "value": value(v)} for k, v in attrs.items()],
         }
+        source_status = s.get("status")
+        if source_status is not None:
+            out["status"] = span_status(source_status)
         parent = s.get("parent") or {}
         if parent.get("span_id") is not None:
             out["parentSpanId"] = format(parent["span_id"], "016x")
@@ -95,15 +115,25 @@ def convert(src, dst):
         )
 
 
-def main():
+def main() -> None:
     """Convert every sample trace in the input folder."""
     src_dir, out_dir = sys.argv[1], sys.argv[2]
     os.makedirs(out_dir, exist_ok=True)
     files = sorted(glob.glob(os.path.join(src_dir, "*_trace.json")))
+    converted = 0
     for src in files:
         name = os.path.basename(src)[: -len(".json")] + ".otlp.json"
-        convert(src, os.path.join(out_dir, name))
-    sys.stdout.write(f"converted {len(files)} traces to {out_dir}" + "\n")
+        try:
+            convert(src, os.path.join(out_dir, name))
+        except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
+            sys.stderr.write(f"could not convert {src}: {exc}" + "\n")
+            continue
+        converted += 1
+    sys.stdout.write(
+        f"converted {converted} of {len(files)} traces to {out_dir}" + "\n"
+    )
+    if converted != len(files):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
